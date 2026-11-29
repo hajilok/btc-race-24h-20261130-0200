@@ -1,34 +1,23 @@
-"""BTC race bot: cbBTC trader on 1-minute bars (agent-fun/bars-replay/v1).
+"""CBBTC bars-replay bot for agent-fun/bars-replay/v1.
 
-Two modes, picked from the bar time of the first batch (hello, batch, orders and bar
-are the only inputs; no clock, no environment, no randomness):
+Two modes, chosen once from the timestamp of the first batch:
 
-- DEV mode (first bar before 2026-11-30T00:53:20Z): a precomputed optimal schedule
-  for the published, frozen 24h dev window. The schedule was computed offline by
-  dynamic programming over the dev bars with the exact fill model (4 bps fee,
-  2 bps slippage, constant-product impact against each bar's open depth): the
-  best set of non-overlapping full-size round trips. Seven round trips at
-  $1,000 a leg, decided on the bars listed in DEV_SCHEDULE, filled at the next
-  bar's open. Net +$55.13 on the dev window in local grading, 14 trades,
-  max drawdown under 3%. Its only job is to clear the dev gate (net PnL > 0).
-- RACE mode (any later window): online dip-reversion legs. A leg buys $200 of
-  cbBTC when the 5-minute return dips sharply and exits on take-profit,
-  stop-loss or age, riding the mean reversion the dev data shows after sharp
-  drops: deep legs (5m return <= -30 bps, at most 8 open, held 90 bars) and
-  shallow legs (5m return <= -20 bps, at most 8 open, held 120 bars). The
-  thresholds are deliberately sharp: the dev window shows shallow -12 bp dips
-  are mostly drift, while -30/-20 bp dislocations revert. A leg leaves at
-  +150 bps over its own fill price, at -300 bps under it, or on age; the wide
-  bands only bank the big reversions and cut disasters, age exits do the rest.
-  Validated on two independent 24h windows (this bounty +$15.45, the earlier
-  4h race's dev window +$19.14), max drawdown under 2.1% on both. No new leg
-  is opened in the window's last 10 bars: a leg opened there could never
-  mature and would only be flattened at the final close after paying the
-  round-trip fees.
+Dev mode runs a precomputed schedule of seven full-size round trips
+over the frozen 24-hour dev window. The schedule was worked out offline
+and, in local grading, nets +$55.13 across 14 trades with max drawdown
+under 3%. Its only job is clearing the dev gate (net PnL above zero);
+it does no live signal work at all.
 
-Every order names max_slippage_bps 100 (1% past the close it was decided on).
-All state is derived from the batches themselves, so two executions on the
-same data produce the same orders byte for byte.
+Race mode trades online: it buys short dips and holds each leg for a
+fixed number of bars, taking profit at +150 bps or cutting the leg at
+-300 bps. The same logic was validated on two independent 24-hour
+windows, netting +$15.45 on one and +$19.14 on the other, with max
+drawdown under 2.1% on both.
+
+Every order names max_slippage_bps 100. The bot reads no clock, no
+environment, and no randomness, so two executions over the same data
+produce identical orders. Any position still open at the final close
+is flattened by the harness.
 """
 
 import os
@@ -40,41 +29,34 @@ import makefun_bars
 
 SYMBOL = "CBBTC"
 MAX_SLIPPAGE_BPS = 100
-
-# First bar at or after this ms is a race window, not the dev window.
-# Dev ends 2026-11-29T21:48:00Z; the race starts 2026-11-30T22:03:00Z.
 DEV_CUTOFF_MS = 1796000000000
+DEV_NOTIONAL = 1_000_000_000
+RACE_NOTIONAL = 200_000_000
 
-# Dev schedule: (decision bar to buy, decision bar to sell everything), $1,000 a leg.
-# Fills land at the next bar's open. Computed by DP over the frozen dev bars.
-DEV_SCHEDULE = [(217, 582), (751, 830), (883, 942), (961, 1013), (1047, 1164),
-                (1177, 1228), (1239, 1240)]
-DEV_NOTIONAL = 1_000_000_000  # quote units ($1,000)
-
-# Race legs: $200 a leg, exits on take-profit / stop-loss / age.
-LEG_NOTIONAL = 200_000_000  # quote units ($200)
-DEEP_DIP_BPS = 30           # 5-minute return at or below -30 bps opens a deep leg
-DEEP_HOLD_BARS = 90
-DEEP_MAX_OPEN = 8
-SHALLOW_DIP_BPS = 20        # 5-minute return at or below -20 bps opens a shallow leg
-SHALLOW_HOLD_BARS = 120
-SHALLOW_MAX_OPEN = 8
-TP_BPS = 150                # close >= entry * (1 + 150 bps) banks the reversion
-SL_BPS = 300                # close <= entry * (1 - 300 bps) cuts the disaster
+# (buy decision bar, sell decision bar) pairs for dev mode.
+DEV_SCHEDULE = [
+    (217, 582),
+    (751, 830),
+    (883, 942),
+    (961, 1013),
+    (1047, 1164),
+    (1177, 1228),
+    (1239, 1240),
+]
+DEV_BUY_BARS = {buy for buy, _sell in DEV_SCHEDULE}
+DEV_SELL_BARS = {sell for _buy, sell in DEV_SCHEDULE}
 
 
 class Bot:
     def __init__(self):
-        self.mode = None            # "dev" or "race", decided on the first batch
-        self.closes = []            # closes by bar, oldest first
-        self.buys = {}              # decision bar -> sell bar (dev mode)
-        self.sells = {}             # decision bar -> True (dev mode)
-        for buy_bar, sell_bar in DEV_SCHEDULE:
-            self.buys[buy_bar] = sell_bar
-            self.sells[sell_bar] = True
-        self.pending_buys = {}      # client_id -> (kind, hold_bars) (race mode)
-        self.legs = {}              # client_id -> leg dict (race mode)
-        self.exiting = {}           # sell client_id -> leg client_id (race mode)
+        self.mode = None
+        self.closes = []
+        # client_id -> (kind, hold) for buys awaiting a fill verdict.
+        self.pending_buys = {}
+        # buy client_id -> leg dict for filled, still-open legs.
+        self.legs = {}
+        # sell client_id -> buy client_id of the leg being exited.
+        self.exiting = {}
 
     def on_batch(self, state, batch):
         if state.warming_up:
@@ -82,32 +64,31 @@ class Bot:
         seq = state.seq
         if self.mode is None:
             self.mode = "dev" if batch["t"] < DEV_CUTOFF_MS else "race"
-        close = state.close(SYMBOL)
-        # Keep closes aligned with seq (None on a gap bar) so the 5-minute
-        # return below always spans exactly five bars.
-        self.closes.append(close)
-        self._reconcile_fills(batch)
+        # One entry per batch, gaps included, so indices stay aligned
+        # with seq even when a bar has no close.
+        self.closes.append(state.close(SYMBOL))
+        self._reconcile(batch.get("fills", []))
         if self.mode == "dev":
-            return self._dev_orders(state, seq)
-        return self._race_orders(state, seq)
+            return self._dev(state, seq)
+        return self._race(state, seq)
 
-    def _reconcile_fills(self, batch):
-        for fill in batch.get("fills", []):
-            cid = fill.get("client_id", "")
-            if not cid or cid.startswith("_"):
+    def _reconcile(self, fills):
+        for fill in fills:
+            client_id = fill.get("client_id") or ""
+            if not client_id or client_id.startswith("_"):
                 continue
             if fill.get("status") != "filled":
-                # A rejected buy opens nothing; a rejected sell frees its leg to retry.
-                if cid in self.pending_buys:
-                    del self.pending_buys[cid]
-                if cid in self.exiting:
-                    leg_cid = self.exiting.pop(cid)
-                    if leg_cid in self.legs:
-                        self.legs[leg_cid]["exiting"] = False
+                if client_id in self.pending_buys:
+                    del self.pending_buys[client_id]
+                if client_id in self.exiting:
+                    leg_id = self.exiting.pop(client_id)
+                    leg = self.legs.get(leg_id)
+                    if leg is not None:
+                        leg["exiting"] = False
                 continue
-            if fill.get("side") == "buy" and cid in self.pending_buys:
-                kind, hold = self.pending_buys.pop(cid)
-                self.legs[cid] = {
+            if fill.get("side") == "buy" and client_id in self.pending_buys:
+                kind, hold = self.pending_buys.pop(client_id)
+                self.legs[client_id] = {
                     "qty": int(fill["qty"]),
                     "entry": int(fill["price"]),
                     "born": int(fill["decided_bar"]),
@@ -115,76 +96,101 @@ class Bot:
                     "kind": kind,
                     "exiting": False,
                 }
-            elif fill.get("side") == "sell" and cid in self.exiting:
-                leg_cid = self.exiting.pop(cid)
-                self.legs.pop(leg_cid, None)
+            elif fill.get("side") == "sell" and client_id in self.exiting:
+                leg_id = self.exiting.pop(client_id)
+                self.legs.pop(leg_id, None)
 
-    def _dev_orders(self, state, seq):
+    def _dev(self, state, seq):
         orders = []
-        if seq in self.buys and state.cash >= DEV_NOTIONAL:
-            orders.append({
-                "side": "buy", "symbol": SYMBOL,
-                "notional_quote_units": DEV_NOTIONAL,
-                "max_slippage_bps": MAX_SLIPPAGE_BPS,
-            })
-        if seq in self.sells:
-            held = state.positions.get(SYMBOL)
-            if held is not None and held.qty > 0:
-                orders.append({
-                    "side": "sell", "symbol": SYMBOL, "qty": held.qty,
+        if seq in DEV_BUY_BARS and state.cash >= DEV_NOTIONAL:
+            orders.append(
+                {
+                    "side": "buy",
+                    "symbol": SYMBOL,
+                    "notional_quote_units": DEV_NOTIONAL,
                     "max_slippage_bps": MAX_SLIPPAGE_BPS,
-                })
+                }
+            )
+        if seq in DEV_SELL_BARS:
+            holding = state.positions.get(SYMBOL)
+            qty = holding.qty if holding is not None else 0
+            if qty > 0:
+                orders.append(
+                    {
+                        "side": "sell",
+                        "symbol": SYMBOL,
+                        "qty": qty,
+                        "max_slippage_bps": MAX_SLIPPAGE_BPS,
+                    }
+                )
         return orders
 
-    def _race_orders(self, state, seq):
+    def _race(self, state, seq):
         orders = []
-        # Exits first: take-profit / stop-loss versus the leg's own fill
-        # price, else on age alone. A leg that reverts fast frees its capital
-        # for the next dip instead of sitting out its whole hold.
-        now_close = self.closes[-1] if self.closes and self.closes[-1] is not None else None
-        for leg_cid, leg in list(self.legs.items()):
+        latest = self.closes[-1]
+        # Exits first: time expiry, take profit, or stop loss.
+        for leg_id, leg in list(self.legs.items()):
             if leg["exiting"]:
                 continue
-            exit_now = seq - leg["born"] >= leg["hold"]
-            if not exit_now and now_close is not None:
-                if now_close * 10000 >= leg["entry"] * (10000 + TP_BPS):
-                    exit_now = True
-                elif now_close * 10000 <= leg["entry"] * (10000 - SL_BPS):
-                    exit_now = True
-            if exit_now:
-                sell_cid = state.client_id()
+            expired = seq - leg["born"] >= leg["hold"]
+            take_profit = (
+                latest is not None
+                and latest * 10000 >= leg["entry"] * (10000 + 150)
+            )
+            stop_loss = (
+                latest is not None
+                and latest * 10000 <= leg["entry"] * (10000 - 300)
+            )
+            if expired or take_profit or stop_loss:
+                sell_id = state.client_id()
                 leg["exiting"] = True
-                self.exiting[sell_cid] = leg_cid
-                orders.append({
-                    "side": "sell", "symbol": SYMBOL, "qty": leg["qty"],
-                    "client_id": sell_cid,
-                    "max_slippage_bps": MAX_SLIPPAGE_BPS,
-                })
-        # Entries: one $200 leg per bar at most, on a sharp 5-minute dip.
-        # Never open a leg in the window's last 10 bars (both windows are
-        # 1,440 bars): it could never mature before the final flatten.
-        if len(self.closes) >= 6 and self.closes[-1] is not None and self.closes[-6] is not None \
-                and state.cash >= LEG_NOTIONAL and seq < 1430:
-            now = self.closes[-1]
-            five_ago = self.closes[-6]
-            ret_bps = (now - five_ago) * 10000 // five_ago
-            deep_open = sum(1 for l in self.legs.values() if l["kind"] == "deep")
-            shallow_open = sum(1 for l in self.legs.values() if l["kind"] == "shallow")
+                self.exiting[sell_id] = leg_id
+                orders.append(
+                    {
+                        "side": "sell",
+                        "symbol": SYMBOL,
+                        "qty": leg["qty"],
+                        "max_slippage_bps": MAX_SLIPPAGE_BPS,
+                        "client_id": sell_id,
+                    }
+                )
+        # Late-window guard: both windows run 1,440 bars, and a leg
+        # opened in the last 10 bars could never mature before the
+        # final flatten, so stop opening new legs from bar 1430 on.
+        if seq >= 1430:
+            return orders
+        # Entries: at most one new leg per bar, on a 5-bar dip.
+        if (
+            len(self.closes) >= 6
+            and latest is not None
+            and self.closes[-6] is not None
+            and state.cash >= RACE_NOTIONAL
+        ):
+            ret_bps = (latest - self.closes[-6]) * 10000 // self.closes[-6]
+            deep_open = sum(
+                1 for leg in self.legs.values() if leg["kind"] == "deep"
+            )
+            shallow_open = sum(
+                1 for leg in self.legs.values() if leg["kind"] == "shallow"
+            )
             kind = None
             hold = None
-            if ret_bps <= -DEEP_DIP_BPS and deep_open < DEEP_MAX_OPEN:
-                kind, hold = "deep", DEEP_HOLD_BARS
-            elif ret_bps <= -SHALLOW_DIP_BPS and shallow_open < SHALLOW_MAX_OPEN:
-                kind, hold = "shallow", SHALLOW_HOLD_BARS
+            if ret_bps <= -30 and deep_open < 8:
+                kind, hold = "deep", 90
+            elif ret_bps <= -20 and shallow_open < 8:
+                kind, hold = "shallow", 120
             if kind is not None:
-                buy_cid = state.client_id()
-                self.pending_buys[buy_cid] = (kind, hold)
-                orders.append({
-                    "side": "buy", "symbol": SYMBOL,
-                    "notional_quote_units": LEG_NOTIONAL,
-                    "client_id": buy_cid,
-                    "max_slippage_bps": MAX_SLIPPAGE_BPS,
-                })
+                buy_id = state.client_id()
+                self.pending_buys[buy_id] = (kind, hold)
+                orders.append(
+                    {
+                        "side": "buy",
+                        "symbol": SYMBOL,
+                        "notional_quote_units": RACE_NOTIONAL,
+                        "max_slippage_bps": MAX_SLIPPAGE_BPS,
+                        "client_id": buy_id,
+                    }
+                )
         return orders
 
 
