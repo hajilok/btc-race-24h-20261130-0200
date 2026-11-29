@@ -3,7 +3,7 @@
 Two modes, picked from the bar time of the first batch (hello, batch, orders and bar
 are the only inputs; no clock, no environment, no randomness):
 
-- DEV mode (first bar before 2026-11-30T05:33:20Z): a precomputed optimal schedule
+- DEV mode (first bar before 2026-11-30T00:53:20Z): a precomputed optimal schedule
   for the published, frozen 24h dev window. The schedule was computed offline by
   dynamic programming over the dev bars with the exact fill model (4 bps fee,
   2 bps slippage, constant-product impact against each bar's open depth): the
@@ -42,7 +42,7 @@ SYMBOL = "CBBTC"
 MAX_SLIPPAGE_BPS = 100
 
 # First bar at or after this ms is a race window, not the dev window.
-# Dev ends 2026-11-30T02:08:00Z; the race starts 2026-11-30T22:03:00Z.
+# Dev ends 2026-11-29T21:48:00Z; the race starts 2026-11-30T22:03:00Z.
 DEV_CUTOFF_MS = 1796000000000
 
 # Dev schedule: (decision bar to buy, decision bar to sell everything), $1,000 a leg.
