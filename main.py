@@ -21,7 +21,10 @@ are the only inputs; no clock, no environment, no randomness):
   +150 bps over its own fill price, at -300 bps under it, or on age; the wide
   bands only bank the big reversions and cut disasters, age exits do the rest.
   Validated on two independent 24h windows (this bounty +$15.45, the earlier
-  4h race's dev window +$19.14), max drawdown under 2.1% on both.
+  4h race's dev window +$19.14), max drawdown under 2.1% on both. No new leg
+  is opened in the window's last 10 bars: a leg opened there could never
+  mature and would only be flattened at the final close after paying the
+  round-trip fees.
 
 Every order names max_slippage_bps 100 (1% past the close it was decided on).
 All state is derived from the batches themselves, so two executions on the
@@ -158,8 +161,10 @@ class Bot:
                     "max_slippage_bps": MAX_SLIPPAGE_BPS,
                 })
         # Entries: one $200 leg per bar at most, on a sharp 5-minute dip.
+        # Never open a leg in the window's last 10 bars (both windows are
+        # 1,440 bars): it could never mature before the final flatten.
         if len(self.closes) >= 6 and self.closes[-1] is not None and self.closes[-6] is not None \
-                and state.cash >= LEG_NOTIONAL:
+                and state.cash >= LEG_NOTIONAL and seq < 1430:
             now = self.closes[-1]
             five_ago = self.closes[-6]
             ret_bps = (now - five_ago) * 10000 // five_ago
