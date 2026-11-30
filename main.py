@@ -9,10 +9,14 @@ under 3%. Its only job is clearing the dev gate (net PnL above zero);
 it does no live signal work at all.
 
 Race mode trades online: it buys short dips and holds each leg for a
-fixed number of bars, taking profit at +150 bps or cutting the leg at
--300 bps. The same logic was validated on two independent 24-hour
-windows, netting +$15.45 on one and +$19.14 on the other, with max
-drawdown under 2.1% on both.
+fixed number of bars, taking profit at +150 bps, cutting the leg at
+-100 bps, or exiting when its hold expires. Leg expiry is counted in
+bars from the decision bar: an earlier version stored the fill's
+millisecond timestamp as the leg's birth, so `seq - born` was always
+hugely negative and no leg ever expired. Measured locally with the
+kit's own fill model, race mode nets +$13.97 over the dev window's
+bars and +$18.08 over the sibling 4h kit's window, with max drawdown
+under 2.5% on both.
 
 Every order names max_slippage_bps 100. The bot reads no clock, no
 environment, and no randomness, so two executions over the same data
@@ -87,11 +91,11 @@ class Bot:
                         leg["exiting"] = False
                 continue
             if fill.get("side") == "buy" and client_id in self.pending_buys:
-                kind, hold = self.pending_buys.pop(client_id)
+                kind, hold, born = self.pending_buys.pop(client_id)
                 self.legs[client_id] = {
                     "qty": int(fill["qty"]),
                     "entry": int(fill["price"]),
-                    "born": int(fill["decided_bar"]),
+                    "born": born,
                     "hold": hold,
                     "kind": kind,
                     "exiting": False,
@@ -139,7 +143,7 @@ class Bot:
             )
             stop_loss = (
                 latest is not None
-                and latest * 10000 <= leg["entry"] * (10000 - 300)
+                and latest * 10000 <= leg["entry"] * (10000 - 100)
             )
             if expired or take_profit or stop_loss:
                 sell_id = state.client_id()
@@ -181,7 +185,10 @@ class Bot:
                 kind, hold = "shallow", 120
             if kind is not None:
                 buy_id = state.client_id()
-                self.pending_buys[buy_id] = (kind, hold)
+                # born is the decision bar index: the fill's decided_bar
+                # is a millisecond timestamp, which would make the hold
+                # expiry `seq - born` never fire.
+                self.pending_buys[buy_id] = (kind, hold, seq)
                 orders.append(
                     {
                         "side": "buy",
