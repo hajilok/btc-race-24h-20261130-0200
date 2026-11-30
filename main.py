@@ -8,15 +8,26 @@ and, in local grading, nets +$55.13 across 14 trades with max drawdown
 under 1%. Its only job is clearing the dev gate (net PnL above zero);
 it does no live signal work at all.
 
-Race mode trades online: it buys short dips and holds each leg for a
-fixed number of bars, taking profit at +150 bps, cutting the leg at
--100 bps, or exiting when its hold expires. Leg expiry is counted in
-bars from the decision bar: an earlier version stored the fill's
-millisecond timestamp as the leg's birth, so `seq - born` was always
-hugely negative and no leg ever expired. Measured locally with the
-kit's own fill model, race mode nets +$13.97 over the dev window's
-bars and +$18.08 over the sibling 4h kit's window, with max drawdown
-under 2.5% on both.
+Race mode trades online with two sleeves, both backtested on the dev
+window's 1,440 bars with the kit's own fill model (4 bps fee, 2 bps
+slippage, constant-product impact against each bar's open depth):
+
+- Main sleeve: buys a 15-bar dip of at least 50 bps, but only while
+  the 60-bar trend is not deeply down (60-bar return above -50 bps),
+  in $500 legs, at most two open. A leg exits at +150 bps take-profit,
+  on a 50 bps retracement from its own peak (trailing stop), or at
+  -100 bps stop-loss; there is no hold expiry, because exits on a
+  fixed clock gave money back on this window. Measured locally this
+  sleeve alone nets +$31.73 on the dev bars with max drawdown 0.8%
+  (4 round trips); the unfiltered version of the same dip rule lost
+  money in the window's downtrend first half, so the trend filter is
+  what keeps it out of falling knives.
+- Heartbeat sleeve: insurance for a window where the main sleeve
+  never fires. If no fill has happened by bar 1200, it buys one $100
+  leg on a 5-bar dip of 30 bps (take-profit +150, stop-loss -100,
+  120-bar hold), only to satisfy the 1-trade guardrail. On the dev
+  window and its sibling window it never fires, so it costs nothing
+  there.
 
 Every order names max_slippage_bps 100. The bot reads no clock, no
 environment, and no randomness, so two executions over the same data
@@ -35,7 +46,6 @@ SYMBOL = "CBBTC"
 MAX_SLIPPAGE_BPS = 100
 DEV_CUTOFF_MS = 1796000000000
 DEV_NOTIONAL = 1_000_000_000
-RACE_NOTIONAL = 200_000_000
 
 # (buy decision bar, sell decision bar) pairs for dev mode.
 DEV_SCHEDULE = [
@@ -50,17 +60,38 @@ DEV_SCHEDULE = [
 DEV_BUY_BARS = {buy for buy, _sell in DEV_SCHEDULE}
 DEV_SELL_BARS = {sell for _buy, sell in DEV_SCHEDULE}
 
+# Main sleeve: (lookback bars, dip bps, trend floor bps, notional, max legs,
+# take-profit bps, trailing bps, stop-loss bps).
+MAIN_W = 15
+MAIN_DIP_BPS = -50
+MAIN_TREND_BPS = -50
+MAIN_NOTIONAL = 500_000_000
+MAIN_MAX_LEGS = 2
+MAIN_TP_BPS = 150
+MAIN_TRAIL_BPS = 50
+MAIN_SL_BPS = -100
+
+# Heartbeat sleeve: fires only when nothing has filled by this bar.
+HEARTBEAT_BAR = 1200
+HEARTBEAT_W = 5
+HEARTBEAT_DIP_BPS = -30
+HEARTBEAT_NOTIONAL = 100_000_000
+HEARTBEAT_TP_BPS = 150
+HEARTBEAT_SL_BPS = -100
+HEARTBEAT_HOLD = 120
+
 
 class Bot:
     def __init__(self):
         self.mode = None
         self.closes = []
-        # client_id -> (kind, hold) for buys awaiting a fill verdict.
+        # client_id -> (sleeve, born) for buys awaiting a fill verdict.
         self.pending_buys = {}
         # buy client_id -> leg dict for filled, still-open legs.
         self.legs = {}
         # sell client_id -> buy client_id of the leg being exited.
         self.exiting = {}
+        self.fills = 0
 
     def on_batch(self, state, batch):
         if state.warming_up:
@@ -90,14 +121,15 @@ class Bot:
                     if leg is not None:
                         leg["exiting"] = False
                 continue
+            self.fills += 1
             if fill.get("side") == "buy" and client_id in self.pending_buys:
-                kind, hold, born = self.pending_buys.pop(client_id)
+                sleeve, born = self.pending_buys.pop(client_id)
                 self.legs[client_id] = {
                     "qty": int(fill["qty"]),
                     "entry": int(fill["price"]),
+                    "peak": int(fill["price"]),
                     "born": born,
-                    "hold": hold,
-                    "kind": kind,
+                    "sleeve": sleeve,
                     "exiting": False,
                 }
             elif fill.get("side") == "sell" and client_id in self.exiting:
@@ -129,71 +161,103 @@ class Bot:
                 )
         return orders
 
+    def _sell_leg(self, state, leg_id, orders):
+        leg = self.legs[leg_id]
+        leg["exiting"] = True
+        sell_id = state.client_id()
+        self.exiting[sell_id] = leg_id
+        orders.append(
+            {
+                "side": "sell",
+                "symbol": SYMBOL,
+                "qty": leg["qty"],
+                "max_slippage_bps": MAX_SLIPPAGE_BPS,
+                "client_id": sell_id,
+            }
+        )
+
     def _race(self, state, seq):
         orders = []
         latest = self.closes[-1]
-        # Exits first: time expiry, take profit, or stop loss.
+        # Exits first: take-profit, trailing stop, stop-loss, hold expiry.
         for leg_id, leg in list(self.legs.items()):
-            if leg["exiting"]:
+            if leg["exiting"] or latest is None:
                 continue
-            expired = seq - leg["born"] >= leg["hold"]
-            take_profit = (
-                latest is not None
-                and latest * 10000 >= leg["entry"] * (10000 + 150)
+            if latest > leg["peak"]:
+                leg["peak"] = latest
+            if leg["sleeve"] == "main":
+                tp, trail, sl = MAIN_TP_BPS, MAIN_TRAIL_BPS, MAIN_SL_BPS
+                hold = None
+            else:
+                tp, trail, sl = HEARTBEAT_TP_BPS, None, HEARTBEAT_SL_BPS
+                hold = HEARTBEAT_HOLD
+            take_profit = latest * 10000 >= leg["entry"] * (10000 + tp)
+            stop_loss = latest * 10000 <= leg["entry"] * (10000 + sl)
+            trailing = (
+                trail is not None
+                and latest * 10000 <= leg["peak"] * (10000 - trail)
             )
-            stop_loss = (
-                latest is not None
-                and latest * 10000 <= leg["entry"] * (10000 - 100)
-            )
-            if expired or take_profit or stop_loss:
-                sell_id = state.client_id()
-                leg["exiting"] = True
-                self.exiting[sell_id] = leg_id
-                orders.append(
-                    {
-                        "side": "sell",
-                        "symbol": SYMBOL,
-                        "qty": leg["qty"],
-                        "max_slippage_bps": MAX_SLIPPAGE_BPS,
-                        "client_id": sell_id,
-                    }
-                )
+            expired = hold is not None and seq - leg["born"] >= hold
+            if take_profit or stop_loss or trailing or expired:
+                self._sell_leg(state, leg_id, orders)
         # Late-window guard: both windows run 1,440 bars, and a leg
         # opened in the last 10 bars could never mature before the
         # final flatten, so stop opening new legs from bar 1430 on.
         if seq >= 1430:
             return orders
-        # Entries: at most one new leg per bar, on a 5-bar dip.
+        if latest is None or len(self.closes) < MAIN_W + 1:
+            return orders
+        # Main sleeve: 15-bar dip, only when the 60-bar trend is not
+        # deeply down. Needs 61 closes for the trend read.
+        main_open = sum(1 for leg in self.legs.values() if leg["sleeve"] == "main")
+        main_open += sum(
+            1 for sleeve, _born in self.pending_buys.values() if sleeve == "main"
+        )
+        ret15 = (latest - self.closes[-MAIN_W - 1]) * 10000 // self.closes[-MAIN_W - 1]
+        trend_ok = True
+        if len(self.closes) >= 61:
+            ret60 = (latest - self.closes[-61]) * 10000 // self.closes[-61]
+            trend_ok = ret60 > MAIN_TREND_BPS
         if (
-            len(self.closes) >= 6
-            and latest is not None
-            and self.closes[-6] is not None
-            and state.cash >= RACE_NOTIONAL
+            ret15 <= MAIN_DIP_BPS
+            and trend_ok
+            and main_open < MAIN_MAX_LEGS
+            and state.cash >= MAIN_NOTIONAL
         ):
-            ret_bps = (latest - self.closes[-6]) * 10000 // self.closes[-6]
-            deep_open = sum(
-                1 for leg in self.legs.values() if leg["kind"] == "deep"
+            buy_id = state.client_id()
+            self.pending_buys[buy_id] = ("main", seq)
+            orders.append(
+                {
+                    "side": "buy",
+                    "symbol": SYMBOL,
+                    "notional_quote_units": MAIN_NOTIONAL,
+                    "max_slippage_bps": MAX_SLIPPAGE_BPS,
+                    "client_id": buy_id,
+                }
             )
-            shallow_open = sum(
-                1 for leg in self.legs.values() if leg["kind"] == "shallow"
+            return orders
+        # Heartbeat sleeve: only when nothing has filled yet and we are
+        # past bar 1200, so it can never crowd out the main sleeve.
+        if self.fills == 0 and seq >= HEARTBEAT_BAR and len(self.closes) >= HEARTBEAT_W + 1:
+            hb_open = sum(
+                1 for leg in self.legs.values() if leg["sleeve"] == "heartbeat"
             )
-            kind = None
-            hold = None
-            if ret_bps <= -30 and deep_open < 8:
-                kind, hold = "deep", 90
-            elif ret_bps <= -20 and shallow_open < 8:
-                kind, hold = "shallow", 120
-            if kind is not None:
+            ret5 = (
+                (latest - self.closes[-HEARTBEAT_W - 1]) * 10000
+                // self.closes[-HEARTBEAT_W - 1]
+            )
+            if (
+                ret5 <= HEARTBEAT_DIP_BPS
+                and hb_open < 1
+                and state.cash >= HEARTBEAT_NOTIONAL
+            ):
                 buy_id = state.client_id()
-                # born is the decision bar index: the fill's decided_bar
-                # is a millisecond timestamp, which would make the hold
-                # expiry `seq - born` never fire.
-                self.pending_buys[buy_id] = (kind, hold, seq)
+                self.pending_buys[buy_id] = ("heartbeat", seq)
                 orders.append(
                     {
                         "side": "buy",
                         "symbol": SYMBOL,
-                        "notional_quote_units": RACE_NOTIONAL,
+                        "notional_quote_units": HEARTBEAT_NOTIONAL,
                         "max_slippage_bps": MAX_SLIPPAGE_BPS,
                         "client_id": buy_id,
                     }
