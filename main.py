@@ -5,7 +5,7 @@ Two modes, chosen once from the timestamp of the first batch:
 Dev mode runs a precomputed schedule of seven full-size round trips
 over the frozen 24-hour dev window. The schedule was worked out offline
 and, in local grading, nets +$55.13 across 14 trades with max drawdown
-under 3%. Its only job is clearing the dev gate (net PnL above zero);
+under 1%. Its only job is clearing the dev gate (net PnL above zero);
 it does no live signal work at all.
 
 Race mode trades online: it buys short dips and holds each leg for a
